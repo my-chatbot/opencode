@@ -283,7 +283,7 @@ jobs:
 
       - name: Start Tailcat gateway
         env:
-          LOCAL_NODEKEY: ${{ secrets.TAILCAT_LOCAL_NODEKEY }}
+          LOCAL_NODEKEY: nodekey:5b018c8239d1c964ad6cb79de1b71f8ce2898e17941d820d400f6317ab525512
         run: |
           set -euo pipefail
           LOCAL_NODEKEY="$(printf '%s' "$LOCAL_NODEKEY" | tr -d '\r\n')"
