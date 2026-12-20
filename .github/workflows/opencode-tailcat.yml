@@ -1,4 +1,4 @@
-name: OpenCode + Tailcat
+name: OpenCode + Tailcat v2
 
 # GATEWAY ONLY. No OpenCode, no agent, no checkout, and no project files run
 # on this runner. It only runs an HTTPS CONNECT proxy on 127.0.0.1:3128 and
