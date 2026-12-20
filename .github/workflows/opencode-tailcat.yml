@@ -1,0 +1,355 @@
+name: OpenCode + Tailcat
+
+# GATEWAY ONLY. No OpenCode, no agent, no checkout, and no project files run
+# on this runner. It only runs an HTTPS CONNECT proxy on 127.0.0.1:3128 and
+# exposes that proxy through Tailcat to the single client node key in
+# TAILCAT_LOCAL_NODEKEY.
+#
+# Traffic path:
+#   local opencode --standalone (tools/files stay local)
+#     -> 127.0.0.1:3128 (tailcat forward on your machine)
+#     -> Tailcat tunnel
+#     -> this runner: Tailcat server -> loopback CONNECT proxy
+#     -> public model API over TLS (end-to-end encrypted)
+#
+# Required repository secret:
+#   TAILCAT_LOCAL_NODEKEY   public key from:
+#                           tailcat genkey --client --key=client-default
+#                           (format: nodekey:<hex>)
+#
+# Local machine usage:
+#   TAILCAT_ADDR='tc...' ./run-local-opencode.sh /path/to/your/project
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Keep alive (minutes, max 350)
+        default: "350"
+        type: string
+
+permissions: {}
+
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Tailcat
+        run: |
+          set -euo pipefail
+          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb
+          tailcat --help >/dev/null
+
+      - name: Start loopback HTTPS CONNECT proxy
+        run: |
+          set -euo pipefail
+          cat > /tmp/egress-proxy.py <<'PY'
+          #!/usr/bin/env python3
+          """Loopback HTTP(S) CONNECT proxy for the Tailcat egress gateway.
+
+          - Listens on 127.0.0.1 only.
+          - Allows CONNECT only to public IPs on allowed ports (default 443).
+          - Rejects private, loopback, link-local and reserved targets.
+          - Does not terminate TLS or inspect tunneled bytes.
+          """
+          import argparse
+          import ipaddress
+          import socket
+          import sys
+          import threading
+          import time
+
+          MAX_HEADER_BYTES = 64 * 1024
+          BUFSIZE = 65536
+
+
+          def log(msg):
+              ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+              print(f"{ts} {msg}", flush=True)
+
+
+          def is_public_ip(ip):
+              try:
+                  addr = ipaddress.ip_address(ip.split("%", 1)[0])
+              except ValueError:
+                  return False
+              return addr.is_global and not (
+                  addr.is_private
+                  or addr.is_loopback
+                  or addr.is_link_local
+                  or addr.is_multicast
+                  or addr.is_reserved
+                  or addr.is_unspecified
+              )
+
+
+          def resolve_public(host, port):
+              infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+              public = []
+              for family, socktype, proto, _, sockaddr in infos:
+                  if is_public_ip(sockaddr[0]):
+                      public.append((family, socktype, proto, sockaddr))
+              if not public:
+                  raise PermissionError("target is not a public IP")
+              return public
+
+
+          def connect_public(host, port, timeout):
+              last_err = None
+              for family, socktype, proto, sockaddr in resolve_public(host, port):
+                  s = socket.socket(family, socktype, proto)
+                  s.settimeout(timeout)
+                  try:
+                      s.connect(sockaddr)
+                      s.settimeout(None)
+                      return s
+                  except OSError as e:
+                      last_err = e
+                      s.close()
+              raise last_err or OSError("connection failed")
+
+
+          def pump(src, dst):
+              try:
+                  while True:
+                      data = src.recv(BUFSIZE)
+                      if not data:
+                          break
+                      dst.sendall(data)
+              except OSError:
+                  pass
+              finally:
+                  try:
+                      dst.shutdown(socket.SHUT_WR)
+                  except OSError:
+                      pass
+
+
+          def read_headers(conn):
+              data = b""
+              while b"\r\n\r\n" not in data:
+                  chunk = conn.recv(4096)
+                  if not chunk:
+                      return None
+                  data += chunk
+                  if len(data) > MAX_HEADER_BYTES:
+                      raise ValueError("request headers too large")
+              head, rest = data.split(b"\r\n\r\n", 1)
+              return head, rest
+
+
+          def deny(conn, code, reason, message):
+              body = (message + "\n").encode()
+              resp = (
+                  f"HTTP/1.1 {code} {reason}\r\n"
+                  "Content-Type: text/plain\r\n"
+                  f"Content-Length: {len(body)}\r\n"
+                  "Connection: close\r\n\r\n"
+              ).encode() + body
+              try:
+                  conn.sendall(resp)
+              except OSError:
+                  pass
+
+
+          def handle(conn, addr, allowed_ports):
+              started = time.time()
+              target = None
+              try:
+                  conn.settimeout(30)
+                  parsed = read_headers(conn)
+                  if parsed is None:
+                      return
+                  head, rest = parsed
+                  lines = head.split(b"\r\n")
+                  try:
+                      method, request_target, version = lines[0].decode("latin-1").split(" ", 2)
+                  except ValueError:
+                      deny(conn, 400, "Bad Request", "malformed request line")
+                      return
+
+                  if method.upper() == "CONNECT":
+                      if ":" not in request_target:
+                          deny(conn, 400, "Bad Request", "CONNECT target must be host:port")
+                          return
+                      host, port_s = request_target.rsplit(":", 1)
+                      host = host.strip("[]")
+                      try:
+                          port = int(port_s)
+                      except ValueError:
+                          deny(conn, 400, "Bad Request", "invalid port")
+                          return
+                      if port not in allowed_ports:
+                          log(f"{addr[0]} CONNECT {host}:{port} DENY port")
+                          deny(conn, 403, "Forbidden", "port not allowed through this gateway")
+                          return
+                      target = f"{host}:{port}"
+                      try:
+                          upstream = connect_public(host, port, 20)
+                      except PermissionError:
+                          log(f"{addr[0]} CONNECT {target} DENY private/non-public target")
+                          deny(conn, 403, "Forbidden", "target must be a public address")
+                          return
+                      except OSError as e:
+                          log(f"{addr[0]} CONNECT {target} FAIL {e}")
+                          deny(conn, 502, "Bad Gateway", "upstream connection failed")
+                          return
+                      conn.settimeout(None)
+                      try:
+                          conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                          if rest:
+                              upstream.sendall(rest)
+                      except OSError:
+                          upstream.close()
+                          return
+                      t = threading.Thread(target=pump, args=(conn, upstream), daemon=True)
+                      t.start()
+                      pump(upstream, conn)
+                      t.join(timeout=5)
+                      upstream.close()
+                      log(f"{addr[0]} CONNECT {target} OK {time.time() - started:.2f}s")
+                      return
+
+                  deny(conn, 405, "Method Not Allowed", "only CONNECT is supported")
+                  log(f"{addr[0]} {method} {request_target} DENY method")
+              except Exception as e:
+                  try:
+                      deny(conn, 400, "Bad Request", "proxy error")
+                  except Exception:
+                      pass
+                  log(f"{addr[0]} {target or '-'} ERROR {type(e).__name__}: {e}")
+              finally:
+                  try:
+                      conn.close()
+                  except OSError:
+                      pass
+
+
+          def main():
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--host", default="127.0.0.1")
+              ap.add_argument("--port", type=int, default=3128)
+              ap.add_argument("--allowed-ports", default="443")
+              args = ap.parse_args()
+              allowed_ports = {int(p) for p in args.allowed_ports.split(",") if p.strip()}
+
+              srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              srv.bind((args.host, args.port))
+              srv.listen(128)
+              log(f"egress proxy listening on {args.host}:{args.port} allowed_ports={sorted(allowed_ports)}")
+              while True:
+                  conn, addr = srv.accept()
+                  threading.Thread(target=handle, args=(conn, addr, allowed_ports), daemon=True).start()
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except KeyboardInterrupt:
+                  sys.exit(0)
+          PY
+
+          rm -f /tmp/egress-proxy.log
+          nohup python3 /tmp/egress-proxy.py --host 127.0.0.1 --port 3128 > /tmp/egress-proxy.log 2>&1 &
+          echo $! > /tmp/egress-proxy.pid
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if python3 -c 'import socket; s=socket.create_connection(("127.0.0.1", 3128), 1); s.close()' 2>/dev/null; then
+              ready=1
+              break
+            fi
+            kill -0 "$(cat /tmp/egress-proxy.pid)" 2>/dev/null || break
+            sleep 0.2
+          done
+          if [ "$ready" != 1 ]; then
+            cat /tmp/egress-proxy.log >&2 || true
+            echo "Egress proxy failed to start" >&2
+            exit 1
+          fi
+
+          # Verify the proxy can reach the model API before publishing the gateway.
+          curl --noproxy '' -sS -x http://127.0.0.1:3128 -o /dev/null --max-time 20 https://opencode.ai/ || {
+            cat /tmp/egress-proxy.log >&2 || true
+            echo "Egress proxy could not reach https://opencode.ai/" >&2
+            exit 1
+          }
+          echo "Egress proxy is ready on 127.0.0.1:3128"
+
+      - name: Start Tailcat gateway
+        env:
+          LOCAL_NODEKEY: ${{ secrets.TAILCAT_LOCAL_NODEKEY }}
+        run: |
+          set -euo pipefail
+          LOCAL_NODEKEY="$(printf '%s' "$LOCAL_NODEKEY" | tr -d '\r\n')"
+          case "$LOCAL_NODEKEY" in
+            nodekey:*) ;;
+            *)
+              echo "Repository secret TAILCAT_LOCAL_NODEKEY is missing or not a nodekey:..." >&2
+              echo "On your local machine run: tailcat genkey --client --key=client-default" >&2
+              echo "Then save its printed public key as TAILCAT_LOCAL_NODEKEY and rerun." >&2
+              exit 1
+              ;;
+          esac
+
+          export TAILCAT_ADDR_FILE=/tmp/tailcat-gateway.addr
+          rm -f "$TAILCAT_ADDR_FILE" /tmp/tailcat-gateway.log
+          nohup tailcat serve --key=new --allow="$LOCAL_NODEKEY" 3128 > /tmp/tailcat-gateway.log 2>&1 &
+          echo $! > /tmp/tailcat-gateway.pid
+
+          for _ in $(seq 1 30); do
+            [ -s "$TAILCAT_ADDR_FILE" ] && break
+            kill -0 "$(cat /tmp/tailcat-gateway.pid)" 2>/dev/null || break
+            sleep 0.5
+          done
+          if [ ! -s "$TAILCAT_ADDR_FILE" ]; then
+            cat /tmp/tailcat-gateway.log >&2 || true
+            echo "Tailcat gateway failed to start" >&2
+            exit 1
+          fi
+          echo "TAILCAT_ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")" >> "$GITHUB_ENV"
+
+      - name: Publish connection instructions
+        run: |
+          set -euo pipefail
+          {
+            echo "## OpenCode + Tailcat egress gateway"
+            echo ""
+            echo "No OpenCode server, agent, or project files are running on this runner. This job only relays HTTPS CONNECT traffic to the public model API from the runner's IP. TLS stays end-to-end between your local OpenCode and the API."
+            echo ""
+            echo "**TAILCAT_ADDR:**"
+            echo '```text'
+            echo "$TAILCAT_ADDR"
+            echo '```'
+            echo ""
+            echo "On your local machine, in the repo containing \`run-local-opencode.sh\`:"
+            echo ""
+            echo '```bash'
+            echo "TAILCAT_ADDR='$TAILCAT_ADDR' ./run-local-opencode.sh /path/to/your/project"
+            echo '```'
+            echo ""
+            echo "OpenCode and your files stay local. Model/API requests go through this runner's egress IP until this job ends (max ${{ inputs.duration }} minutes). Stop the local script's \`tailcat forward\` by exiting OpenCode."
+            echo ""
+            echo "The local machine must hold the Tailcat client key whose public key equals repository secret \`TAILCAT_LOCAL_NODEKEY\`. If you do not have it yet, run \`tailcat genkey --client --key=client-default\` locally, put the printed \`nodekey:...\` in that secret, and start this workflow again."
+            echo ""
+            echo "Blunt note: OpenCode's free daily quota is IP-based, and this only changes the egress IP to the runner's. It does not create unlimited quota, and shared/datacenter runner IPs can also be rate-limited or flagged. For reliable access, use a paid provider key/OpenCode Go or a local model."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep alive
+        run: sleep "${{ inputs.duration }}m"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          for f in /tmp/egress-proxy.pid /tmp/tailcat-gateway.pid; do
+            if [ -s "$f" ]; then
+              kill "$(cat "$f")" 2>/dev/null || true
+            fi
+          done
+          pkill -f '/tmp/egress-proxy.py' || true
+          pkill -f 'tailcat serve' || true
