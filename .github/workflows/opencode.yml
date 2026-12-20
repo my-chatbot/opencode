@@ -1,0 +1,94 @@
+name: OpenCode + Tailcat
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Keep alive (minutes)
+        default: "350"
+        type: string
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install OpenCode
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Install Tailcat
+        run: |
+          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          sudo apt install -y ./tailcat_0.8.0_linux_amd64.deb
+
+      # OpenCode v2.5.1+ always enforces auth. Set a known password so the
+      # client can match it. Bound to loopback — only Tailcat reaches it.
+      - name: Start OpenCode
+        env:
+          OPENCODE_PASSWORD: ${{ secrets.OPENCODE_PASSWORD }}
+        run: |
+          nohup opencode serve --hostname 127.0.0.1 --port 4096 > server.log 2>&1 &
+          for _ in {1..20}; do
+            curl -sf http://127.0.0.1:4096/global/health && exit 0
+            sleep 2
+          done
+          cat server.log
+          exit 1
+
+      # --allow pins the tunnel to one WireGuard public key.
+      # stderr is discarded because Tailcat prints the secret address there.
+      - name: Start Tailcat
+        env:
+          CLIENT_NODEKEY: ${{ secrets.TAILCAT_CLIENT_NODEKEY }}
+        run: |
+          if [ -z "$CLIENT_NODEKEY" ]; then
+            echo "TAILCAT_CLIENT_NODEKEY secret is required" >&2
+            exit 1
+          fi
+
+          export TAILCAT_ADDR_FILE=/tmp/tailcat.addr
+          nohup tailcat serve --allow="$CLIENT_NODEKEY" 4096 > /dev/null 2>&1 &
+
+          for _ in {1..15}; do
+            [ -s "$TAILCAT_ADDR_FILE" ] && break
+            sleep 2
+          done
+          [ -s "$TAILCAT_ADDR_FILE" ] || { echo "Tailcat failed to start" >&2; exit 1; }
+
+          echo "TAILCAT_ADDR=$(tr -d '\n' < "$TAILCAT_ADDR_FILE")" >> "$GITHUB_ENV"
+
+      - name: Publish connection info
+        run: |
+          {
+            echo "## OpenCode server is running"
+            echo ""
+            echo "**Tailcat address:** \`$TAILCAT_ADDR\`"
+            echo ""
+            echo "### Step 1 — open the tunnel (local machine)"
+            echo ""
+            echo '```bash'
+            echo "tailcat forward $TAILCAT_ADDR 4096:4096"
+            echo '```'
+            echo ""
+            echo "### Step 2 — connect OpenCode (second terminal)"
+            echo ""
+            echo '```bash'
+            echo "export OPENCODE_PASSWORD='<your-OPENCODE_PASSWORD-secret>'"
+            echo "opencode --server http://127.0.0.1:4096"
+            echo '```'
+            echo ""
+            echo "**Auth:** username \`opencode\`, password from the \`OPENCODE_PASSWORD\` secret."
+            echo "Tailcat's \`--allow\` WireGuard allowlist is the transport-layer gate."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep alive
+        run: sleep "${{ inputs.duration }}m"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          pkill -f 'tailcat serve' || true
+          pkill -f 'opencode serve' || true
