@@ -14,14 +14,23 @@ name: OpenCode + Tailcat v2
 # The Tailcat client public key below is an allowlist key, not a secret.
 # It is safe to keep in the workflow file. Never put a private key here.
 #
-# Set `gateways` to 1-10 total gateway jobs and `active` (default 2) to how
-# many run at once. Extra jobs wait in the workflow matrix and start
-# automatically when a running gateway job exits, giving a rolling pool.
-# The "all gateway addresses" job waits for the initial active gateway
-# addresses and prints a combined summary/log block, then exits while the
-# gateway jobs keep running.
+# Default is a single runner: `gateways=1`, `active=1`. Use the local script to
+# dispatch and connect in one command:
+#   ./run-local-opencode.sh /path/to/project
+# It cancels this workflow run when you exit, so the runner stops; rerun the
+# script to get a fresh runner.
 #
-# Rolling pool usage (2 runners active, queued runners replace used ones):
+# Set `gateways` to 1-10 total gateway jobs and `active` (default 1) to how
+# many run at once. Setting `gateways` > `active` (e.g. 10 and 2) turns this
+# into a rolling pool: extra jobs wait in the workflow matrix and start
+# automatically when a running gateway job exits. The "all gateway addresses"
+# job waits for the initial active gateway addresses and prints a combined
+# summary/log block, then exits while the gateway jobs keep running.
+#
+# Rolling pool usage (optional, 2 active with queued replacements):
+#   GATEWAY_TOTAL=10 GATEWAY_POOL=2 ./run-local-opencode.sh /path/to/your/project
+#
+# Attach to an existing run without dispatching:
 #   GATEWAY_REPO=owner/repo GATEWAY_RUN_ID=12345 \
 #     ./run-local-opencode.sh /path/to/your/project
 #
@@ -43,7 +52,7 @@ on:
         type: string
       gateways:
         description: Total gateway jobs in this run (1-10; extras wait for a pool slot)
-        default: "3"
+        default: "1"
         type: choice
         options:
           - "1"
@@ -57,8 +66,8 @@ on:
           - "9"
           - "10"
       active:
-        description: Gateway runners running at once (rolling pool size, 1-5)
-        default: "2"
+        description: Gateway runners running at once (1-5; set both to 2+ for rolling pool)
+        default: "1"
         type: choice
         options:
           - "1"
@@ -603,6 +612,18 @@ jobs:
             else
               echo "## OpenCode + Tailcat gateway addresses ($COUNT)"
               echo ""
+              echo "**Repository:** \`$REPO\`  **Workflow run:** \`$RUN_ID\`"
+              echo ""
+              echo "Attach locally (cancels this workflow run when you exit or press Ctrl+C):"
+              echo ""
+              echo '```bash'
+              if [ "$ACTIVE" = 1 ]; then
+                echo "GATEWAY_REPO='$REPO' GATEWAY_RUN_ID='$RUN_ID' ./run-local-opencode.sh /path/to/your/project"
+              else
+                echo "GATEWAY_REPO='$REPO' GATEWAY_RUN_ID='$RUN_ID' GATEWAY_POOL='$ACTIVE' ./run-local-opencode.sh /path/to/your/project"
+              fi
+              echo '```'
+              echo ""
               echo "**TAILCAT_ADDRS:**"
             fi
             echo '```text'
@@ -626,6 +647,6 @@ jobs:
             if [ "$ROLLING" = 1 ]; then
               echo "Rolling mode keeps $ACTIVE runner(s) active from a queue of $COUNT; when a gateway IP hits the daily limit the script stops that runner, switches to the standby, and lets GitHub start the next queued job automatically. Multiple gateways only add quota when their egress IPs differ. Gateway jobs end after at most $DURATION minutes."
             else
-              echo "OpenCode and your files stay local. Model/API traffic exits through the gateway runners' IPs until the gateway jobs end (up to $DURATION minutes). The local script starts one tunnel per address, prints each egress IP, warns on duplicate IPs, and auto-switches when a gateway hits the daily free limit. Multiple gateways only add quota when their egress IPs differ."
+              echo "Each address is an active gateway runner IP until the workflow jobs end (up to $DURATION minutes). The launcher prints each egress IP, warns on duplicate IPs, and with multiple fixed addresses auto-switches when a gateway hits the daily free limit. Multiple gateways only add quota when their egress IPs differ. Attach mode cancels this workflow run on exit by default; set GATEWAY_CANCEL_ON_EXIT=0 to keep it running."
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
