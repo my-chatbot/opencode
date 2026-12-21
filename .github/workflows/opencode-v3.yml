@@ -17,15 +17,10 @@ permissions:
   contents: read
 
 jobs:
-  # ==================================================================
-  # 1. KEYGEN — generates the coordinator client keypair ONCE per run.
-  #    Public key goes to job output; private key goes to an artifact.
-  # ==================================================================
   keygen:
     runs-on: ubuntu-latest
     outputs:
       coordinator_nodekey: ${{ steps.gen.outputs.coordinator_nodekey }}
-
     steps:
       - name: Install Tailcat
         run: |
@@ -41,9 +36,6 @@ jobs:
           PUB=$(grep -o 'nodekey:[a-f0-9]*' /tmp/genkey.out | head -1)
           [ -n "$PUB" ] || { cat /tmp/genkey.out >&2; exit 1; }
           echo "coordinator_nodekey=$PUB" >> "$GITHUB_OUTPUT"
-          echo "Coordinator public key: $PUB"
-
-          # Encode the private key for transport — never echoed to logs.
           base64 -w0 "$HOME/.config/tailcat/keys/coord-key.private.json" > /tmp/coord-key.b64
 
       - name: Upload coordinator private key
@@ -53,10 +45,6 @@ jobs:
           path: /tmp/coord-key.b64
           retention-days: 1
 
-  # ==================================================================
-  # 2. BACKENDS ×10 — each runs a loopback CONNECT proxy and a
-  #    Tailcat server that accepts ONLY the coordinator's public key.
-  # ==================================================================
   backend:
     needs: keygen
     runs-on: ubuntu-latest
@@ -73,11 +61,101 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb
 
+      # ── 完整的 Python CONNECT 代理，没有任何占位符 ──
       - name: Start loopback CONNECT proxy
         run: |
-          # ... your existing /tmp/egress-proxy.py block unchanged ...
-          # Binds 127.0.0.1:3128, allows CONNECT to public IPs on 443 only.
-          ...
+          cat > /tmp/egress-proxy.py <<'PY'
+          import ipaddress, socket, threading, time
+
+          def log(msg):
+              print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}", flush=True)
+
+          def is_public(ip):
+              try:
+                  a = ipaddress.ip_address(ip.split("%", 1)[0])
+              except ValueError:
+                  return False
+              return a.is_global and not (
+                  a.is_private or a.is_loopback
+                  or a.is_link_local or a.is_multicast
+                  or a.is_reserved or a.is_unspecified
+              )
+
+          def pump(src, dst):
+              try:
+                  while True:
+                      d = src.recv(65536)
+                      if not d:
+                          break
+                      dst.sendall(d)
+              except OSError:
+                  pass
+              finally:
+                  try:
+                      dst.shutdown(socket.SHUT_WR)
+                  except OSError:
+                      pass
+
+          def handle(c):
+              try:
+                  c.settimeout(15)
+                  head = b""
+                  while b"\r\n\r\n" not in head:
+                      ch = c.recv(4096)
+                      if not ch:
+                          return
+                      head += ch
+                  line = head.split(b"\r\n", 1)[0].decode("latin-1")
+                  method, target, _ = line.split(" ", 2)
+                  if method.upper() != "CONNECT":
+                      c.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                      return
+                  host, port_s = target.rsplit(":", 1)
+                  host = host.strip("[]")
+                  port = int(port_s)
+                  if port != 443:
+                      c.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                      return
+                  infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                  pub = [i for i in infos if is_public(i[4][0])]
+                  if not pub:
+                      c.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                      return
+                  fam, typ, proto, _, addr = pub[0]
+                  up = socket.socket(fam, typ, proto)
+                  up.settimeout(15)
+                  up.connect(addr)
+                  up.settimeout(None)
+                  c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                  t = threading.Thread(target=pump, args=(c, up), daemon=True)
+                  t.start()
+                  pump(up, c)
+                  t.join(timeout=5)
+              except Exception:
+                  try:
+                      c.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                  except Exception:
+                      pass
+              finally:
+                  try:
+                      c.close()
+                  except OSError:
+                      pass
+
+          srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          srv.bind(("127.0.0.1", 3128))
+          srv.listen(128)
+          log("proxy listening on 127.0.0.1:3128")
+          while True:
+              conn, _ = srv.accept()
+              threading.Thread(target=handle, args=(conn,), daemon=True).start()
+          PY
+
+          nohup python3 /tmp/egress-proxy.py > /tmp/proxy.log 2>&1 &
+          sleep 1
+          curl -sS -x http://127.0.0.1:3128 -o /dev/null --max-time 15 https://opencode.ai/ \
+            || { cat /tmp/proxy.log; exit 1; }
 
       - name: Start Tailcat backend
         env:
@@ -109,11 +187,6 @@ jobs:
           pkill -f 'tailcat serve' || true
           pkill -f 'egress-proxy.py' || true
 
-  # ==================================================================
-  # 3. COORDINATOR — restores the private key artifact, opens 10
-  #    Tailcat forwards, load-balances with HAProxy, exposes ONE
-  #    Tailcat address to the local client.
-  # ==================================================================
   coordinator:
     needs: [keygen, backend]
     runs-on: ubuntu-latest
@@ -152,7 +225,6 @@ jobs:
             [ "$COUNT" -ge 10 ] && exit 0
             sleep 10
           done
-          echo "Timed out waiting for backends" >&2
           exit 1
 
       - name: Download backend addresses
