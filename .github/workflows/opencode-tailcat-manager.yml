@@ -205,8 +205,8 @@ jobs:
             COUNT=$(gh api \
               "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
               --jq '[.artifacts[] | select(.name | startswith("backend-addr-"))] | length')
-            echo "attempt $attempt: $COUNT/3"
-            [ "$COUNT" -ge 3 ] && exit 0
+            echo "attempt $attempt: $COUNT/1"
+            [ "$COUNT" -ge 1 ] && exit 0
             sleep 10
           done
           exit 1
@@ -254,7 +254,7 @@ jobs:
             echo ""
             echo "backend egress"
             echo "  balance roundrobin"
-            for n in 1 2 3; do
+            for n in 1; do
               echo "  server shard$n 127.0.0.1:$((4000+n)) check inter 10s fall 3 rise 2"
             done
           } > /tmp/haproxy.cfg
