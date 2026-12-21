@@ -1,4 +1,4 @@
-name: OpenCode + Tailcat v2
+name: OpenCode + Tailcat
 
 # GATEWAY ONLY. No OpenCode, no agent, no checkout, and no project files run
 # on this runner. It only runs an HTTPS CONNECT proxy on 127.0.0.1:3128 and
@@ -14,8 +14,18 @@ name: OpenCode + Tailcat v2
 # The Tailcat client public key below is an allowlist key, not a secret.
 # It is safe to keep in the workflow file. Never put a private key here.
 #
-# Local machine usage:
+# Set the `gateways` input to 1-5 to start that many independent gateway jobs
+# in one dispatch (one runner, one Tailcat address each). Collect one
+# TAILCAT_ADDR per gateway from the run summary, then:
+#
+# Local machine usage (single gateway):
 #   TAILCAT_ADDR='tc...' ./run-local-opencode.sh /path/to/your/project
+#
+# Local machine usage (multiple gateways):
+#   TAILCAT_ADDRS='tc...,tc...' ./run-local-opencode.sh /path/to/your/project
+#
+# Multiple gateways only add free quota when they egress from different public
+# IPs. The local script prints each egress IP and warns on duplicates.
 
 on:
   workflow_dispatch:
@@ -24,6 +34,16 @@ on:
         description: Keep alive (minutes, max 350)
         default: "350"
         type: string
+      gateways:
+        description: Number of gateway runners to start (1-5)
+        default: "1"
+        type: choice
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
       local_nodekey:
         description: Local Tailcat client public key (nodekey:...)
         default: "nodekey:5b018c8239d1c964ad6cb79de1b71f8ce2898e17941d820d400f6317ab525512"
@@ -32,9 +52,43 @@ on:
 permissions: {}
 
 jobs:
+  prepare:
+    name: prepare gateway matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Build gateway matrix
+        id: matrix
+        env:
+          GATEWAYS: ${{ inputs.gateways }}
+        run: |
+          set -euo pipefail
+          case "$GATEWAYS" in
+            1|2|3|4|5) ;;
+            *)
+              echo "gateways input must be 1-5, got: $GATEWAYS" >&2
+              exit 1
+              ;;
+          esac
+          list=""
+          i=1
+          while [ "$i" -le "$GATEWAYS" ]; do
+            [ -z "$list" ] || list="$list,"
+            list="$list$i"
+            i=$((i + 1))
+          done
+          printf 'matrix={"gateway":[%s]}\n' "$list" >> "$GITHUB_OUTPUT"
+
   gateway:
+    name: gateway ${{ matrix.gateway }}
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Install Tailcat
@@ -316,21 +370,43 @@ jobs:
           echo "TAILCAT_ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")" >> "$GITHUB_ENV"
 
       - name: Publish connection instructions
+        env:
+          GATEWAY_INDEX: ${{ matrix.gateway }}
+          GATEWAY_COUNT: ${{ inputs.gateways }}
+          GATEWAY_DURATION: ${{ inputs.duration }}
         run: |
           set -euo pipefail
           {
-            echo "## OpenCode + Tailcat egress gateway"
+            echo "## OpenCode + Tailcat gateway $GATEWAY_INDEX of $GATEWAY_COUNT"
             echo ""
             echo "No OpenCode server, agent, or project files are running on this runner. This job only relays HTTPS CONNECT traffic to the public model API from the runner's IP. TLS stays end-to-end between your local OpenCode and the API."
             echo ""
-            echo "**TAILCAT_ADDR:**"
+            echo "**TAILCAT_ADDR (gateway $GATEWAY_INDEX):**"
             echo '```text'
             echo "$TAILCAT_ADDR"
             echo '```'
             echo ""
-            echo '```bash'
-            echo "TAILCAT_ADDR='$TAILCAT_ADDR' "
-            echo '```'
+            if [ "$GATEWAY_COUNT" = "1" ]; then
+              echo "On your local machine, in the repo containing \`run-local-opencode.sh\`:"
+              echo ""
+              echo '```bash'
+              echo "TAILCAT_ADDR='$TAILCAT_ADDR' ./run-local-opencode.sh /path/to/your/project"
+              echo '```'
+            else
+              echo "Collect one \`TAILCAT_ADDR\` from each gateway summary ($GATEWAY_COUNT total), then on your local machine, in the repo containing \`run-local-opencode.sh\`:"
+              echo ""
+              echo '```bash'
+              echo "TAILCAT_ADDRS='<gateway 1 addr>,<gateway 2 addr>,...' ./run-local-opencode.sh /path/to/your/project"
+              echo '```'
+              echo ""
+              echo "The local script starts one tunnel per address, prints each egress IP, warns if runners reused the same IP, and rotates away from an IP that hits the daily free limit (exit OpenCode to switch to the next gateway)."
+            fi
+            echo ""
+            echo "OpenCode and your files stay local. Model/API requests go through this gateway runner's egress IP until this job ends (max $GATEWAY_DURATION minutes). Stop the local script's \`tailcat forward\` by exiting OpenCode."
+            echo ""
+            echo "The local machine must hold the Tailcat client key whose public key equals the workflow input \`local_nodekey\`. If your key differs, run \`tailcat printpub\` locally and start this workflow with that \`nodekey:...\` value."
+            echo ""
+            echo "Blunt note: OpenCode's free daily quota is IP-based, and this only changes the egress IP to the runner's. It does not create unlimited quota, shared/datacenter runner IPs can also be rate-limited or flagged, and multiple gateways only add quota when their egress IPs differ. For reliable access, use a paid provider key/OpenCode Go or a local model."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep alive
