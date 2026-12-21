@@ -1,0 +1,246 @@
+name: OpenCode + Tailcat (10 shards, one address)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Keep alive (minutes, max 350)"
+        default: "350"
+        type: string
+      local_nodekey:
+        description: "Your local Tailcat client public key (nodekey:...)"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  # ==================================================================
+  # 1. KEYGEN — generates the coordinator client keypair ONCE per run.
+  #    Public key goes to job output; private key goes to an artifact.
+  # ==================================================================
+  keygen:
+    runs-on: ubuntu-latest
+    outputs:
+      coordinator_nodekey: ${{ steps.gen.outputs.coordinator_nodekey }}
+
+    steps:
+      - name: Install Tailcat
+        run: |
+          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb
+
+      - name: Generate coordinator client key
+        id: gen
+        run: |
+          set -euo pipefail
+          tailcat genkey --client --key=coord-key > /tmp/genkey.out 2>&1
+          PUB=$(grep -o 'nodekey:[a-f0-9]*' /tmp/genkey.out | head -1)
+          [ -n "$PUB" ] || { cat /tmp/genkey.out >&2; exit 1; }
+          echo "coordinator_nodekey=$PUB" >> "$GITHUB_OUTPUT"
+          echo "Coordinator public key: $PUB"
+
+          # Encode the private key for transport — never echoed to logs.
+          base64 -w0 "$HOME/.config/tailcat/keys/coord-key.private.json" > /tmp/coord-key.b64
+
+      - name: Upload coordinator private key
+        uses: actions/upload-artifact@v4
+        with:
+          name: coordinator-private-key
+          path: /tmp/coord-key.b64
+          retention-days: 1
+
+  # ==================================================================
+  # 2. BACKENDS ×10 — each runs a loopback CONNECT proxy and a
+  #    Tailcat server that accepts ONLY the coordinator's public key.
+  # ==================================================================
+  backend:
+    needs: keygen
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+
+    steps:
+      - name: Install Tailcat
+        run: |
+          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb
+
+      - name: Start loopback CONNECT proxy
+        run: |
+          # ... your existing /tmp/egress-proxy.py block unchanged ...
+          # Binds 127.0.0.1:3128, allows CONNECT to public IPs on 443 only.
+          ...
+
+      - name: Start Tailcat backend
+        env:
+          COORDINATOR_NODEKEY: ${{ needs.keygen.outputs.coordinator_nodekey }}
+        run: |
+          export TAILCAT_ADDR_FILE=/tmp/tailcat.addr
+          nohup tailcat serve --key=new --allow="$COORDINATOR_NODEKEY" 3128 \
+            > /tmp/tailcat.log 2>&1 &
+          for _ in $(seq 1 30); do
+            [ -s "$TAILCAT_ADDR_FILE" ] && break
+            sleep 0.5
+          done
+          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat.log; exit 1; }
+          cp "$TAILCAT_ADDR_FILE" "/tmp/backend-${{ matrix.shard }}.addr"
+
+      - name: Upload backend address
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-addr-${{ matrix.shard }}
+          path: /tmp/backend-${{ matrix.shard }}.addr
+          retention-days: 1
+
+      - name: Keep alive
+        run: sleep "${{ inputs.duration }}m"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          pkill -f 'tailcat serve' || true
+          pkill -f 'egress-proxy.py' || true
+
+  # ==================================================================
+  # 3. COORDINATOR — restores the private key artifact, opens 10
+  #    Tailcat forwards, load-balances with HAProxy, exposes ONE
+  #    Tailcat address to the local client.
+  # ==================================================================
+  coordinator:
+    needs: [keygen, backend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Tailcat and HAProxy
+        run: |
+          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb haproxy
+
+      - name: Download coordinator private key
+        uses: actions/download-artifact@v4
+        with:
+          name: coordinator-private-key
+          path: /tmp/coord-key
+
+      - name: Restore coordinator private key
+        run: |
+          mkdir -p "$HOME/.config/tailcat/keys"
+          base64 -d /tmp/coord-key/coord-key.b64 \
+            > "$HOME/.config/tailcat/keys/coord-key.private.json"
+          chmod 600 "$HOME/.config/tailcat/keys/coord-key.private.json"
+          tailcat printpub --key=coord-key
+
+      - name: Wait for 10 backend addresses
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in $(seq 1 60); do
+            COUNT=$(gh api \
+              "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name | startswith("backend-addr-"))] | length')
+            echo "attempt $attempt: $COUNT/10"
+            [ "$COUNT" -ge 10 ] && exit 0
+            sleep 10
+          done
+          echo "Timed out waiting for backends" >&2
+          exit 1
+
+      - name: Download backend addresses
+        uses: actions/download-artifact@v4
+        with:
+          pattern: backend-addr-*
+          path: /tmp/backend-addrs
+          merge-multiple: true
+
+      - name: Start 10 Tailcat forwards
+        run: |
+          i=0
+          for f in $(ls /tmp/backend-addrs/backend-*.addr | sort -V); do
+            i=$((i+1))
+            ADDR=$(tr -d '\r\n' < "$f")
+            PORT=$((4000+i))
+            nohup tailcat forward \
+              --key="$HOME/.config/tailcat/keys/coord-key.private.json" \
+              --bind=127.0.0.1 "$ADDR" "${PORT}:3128" \
+              > "/tmp/fwd-${i}.log" 2>&1 &
+          done
+
+      - name: Start HAProxy
+        run: |
+          {
+            echo "global"
+            echo "  log stdout format raw local0"
+            echo "  maxconn 4096"
+            echo ""
+            echo "defaults"
+            echo "  log global"
+            echo "  mode tcp"
+            echo "  option tcplog"
+            echo "  timeout connect 10s"
+            echo "  timeout client 120s"
+            echo "  timeout server 120s"
+            echo ""
+            echo "frontend gateway"
+            echo "  bind 127.0.0.1:3128"
+            echo "  default_backend egress"
+            echo ""
+            echo "backend egress"
+            echo "  balance roundrobin"
+            for n in $(seq 1 10); do
+              echo "  server shard$n 127.0.0.1:$((4000+n)) check inter 10s fall 3 rise 2"
+            done
+          } > /tmp/haproxy.cfg
+
+          nohup haproxy -f /tmp/haproxy.cfg > /tmp/haproxy.log 2>&1 &
+          sleep 2
+          curl -sS -x http://127.0.0.1:3128 -o /dev/null --max-time 20 https://opencode.ai/ \
+            || { cat /tmp/haproxy.log; exit 1; }
+
+      - name: Start Tailcat coordinator
+        env:
+          LOCAL_NODEKEY: ${{ inputs.local_nodekey }}
+        run: |
+          export TAILCAT_ADDR_FILE=/tmp/tailcat-coord.addr
+          nohup tailcat serve --key=new --allow="$LOCAL_NODEKEY" 3128 \
+            > /tmp/tailcat-coord.log 2>&1 &
+          for _ in $(seq 1 30); do
+            [ -s "$TAILCAT_ADDR_FILE" ] && break
+            sleep 0.5
+          done
+          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat-coord.log; exit 1; }
+          echo "TAILCAT_ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")" >> "$GITHUB_ENV"
+
+      - name: Publish connection instructions
+        run: |
+          {
+            echo "## OpenCode + Tailcat — 10 egress shards, one address"
+            echo ""
+            echo "**TAILCAT_ADDR:**"
+            echo '```text'
+            echo "$TAILCAT_ADDR"
+            echo '```'
+            echo ""
+            echo '```bash'
+            echo "TAILCAT_ADDR='$TAILCAT_ADDR' ./run-local-opencode.sh /path/to/project"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep alive
+        run: sleep "${{ inputs.duration }}m"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          pkill -f 'tailcat serve' || true
+          pkill -f 'tailcat forward' || true
+          pkill -f 'haproxy' || true
