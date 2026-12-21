@@ -328,17 +328,9 @@ jobs:
             echo "$TAILCAT_ADDR"
             echo '```'
             echo ""
-            echo "On your local machine, in the repo containing \`run-local-opencode.sh\`:"
-            echo ""
             echo '```bash'
-            echo "TAILCAT_ADDR='$TAILCAT_ADDR' ./run-local-opencode.sh /path/to/your/project"
+            echo "TAILCAT_ADDR='$TAILCAT_ADDR' "
             echo '```'
-            echo ""
-            echo "OpenCode and your files stay local. Model/API requests go through this runner's egress IP until this job ends (max ${{ inputs.duration }} minutes). Stop the local script's \`tailcat forward\` by exiting OpenCode."
-            echo ""
-            echo "The local machine must hold the Tailcat client key whose public key equals the workflow input \`local_nodekey\`. If your key differs, run \`tailcat printpub\` locally and start this workflow with that \`nodekey:...\` value."
-            echo ""
-            echo "Blunt note: OpenCode's free daily quota is IP-based, and this only changes the egress IP to the runner's. It does not create unlimited quota, and shared/datacenter runner IPs can also be rate-limited or flagged. For reliable access, use a paid provider key/OpenCode Go or a local model."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep alive
