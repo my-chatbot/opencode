@@ -1,0 +1,62 @@
+name: OpenCode + Tailcat (Replacement Backend)
+
+on:
+  repository_dispatch:
+    types: [replace-backend]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  replacement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Tailcat
+        run: |
+          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb
+
+      - name: Start loopback CONNECT proxy
+        run: |
+          # Paste the exact same egress-proxy.py from the manager workflow here.
+          cat > /tmp/egress-proxy.py <<'PY'
+          # ... (copy the full Python proxy from the manager workflow) ...
+          PY
+          nohup python3 /tmp/egress-proxy.py > /tmp/proxy.log 2>&1 &
+          sleep 1
+          curl -sS -x http://127.0.0.1:3128 -o /dev/null --max-time 15 https://opencode.ai/ \
+            || { cat /tmp/proxy.log; exit 1; }
+
+      - name: Start Tailcat backend
+        env:
+          COORDINATOR_NODEKEY: ${{ github.event.client_payload.coordinator_nodekey }}
+        run: |
+          export TAILCAT_ADDR_FILE=/tmp/tailcat.addr
+          nohup tailcat serve --key=new --allow="$COORDINATOR_NODEKEY" 3128 \
+            > /tmp/tailcat.log 2>&1 &
+          for _ in $(seq 1 30); do
+            [ -s "$TAILCAT_ADDR_FILE" ] && break
+            sleep 0.5
+          done
+          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat.log; exit 1; }
+          cp "$TAILCAT_ADDR_FILE" /tmp/replacement.addr
+
+      - name: Upload replacement address
+        uses: actions/upload-artifact@v4
+        with:
+          name: replacement-addr-${{ github.event.client_payload.replacement_id }}
+          path: /tmp/replacement.addr
+          retention-days: 1
+
+      - name: Keep alive
+        run: sleep 350m
+
+      - name: Cleanup
+        if: always()
+        run: |
+          pkill -f 'tailcat serve' || true
+          pkill -f 'egress-proxy.py' || true
