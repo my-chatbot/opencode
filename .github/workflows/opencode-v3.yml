@@ -36,12 +36,8 @@ jobs:
           PUB=$(grep -o 'nodekey:[a-f0-9]*' /tmp/genkey.out | head -1)
           [ -n "$PUB" ] || { cat /tmp/genkey.out >&2; exit 1; }
           echo "coordinator_nodekey=$PUB" >> "$GITHUB_OUTPUT"
-
-          # Copy the private key JSON file to /tmp so upload-artifact can
-          # reach it without relying on $HOME expansion in the action.
           cp "$HOME/.config/tailcat/keys/coord-key.private.json" /tmp/coord-key.private.json
 
-      # No base64 — upload the JSON file as-is.
       - name: Upload coordinator private key
         uses: actions/upload-artifact@v4
         with:
@@ -191,7 +187,8 @@ jobs:
           pkill -f 'egress-proxy.py' || true
 
   coordinator:
-    needs: [keygen, backend]
+    # FIX: depend only on keygen, not backend
+    needs: keygen
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -202,7 +199,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb haproxy
 
-      # No base64 — download the JSON file as-is.
       - name: Download coordinator private key
         uses: actions/download-artifact@v4
         with:
@@ -217,11 +213,30 @@ jobs:
           chmod 600 "$HOME/.config/tailcat/keys/coord-key.private.json"
           tailcat printpub --key=coord-key
 
+      # Start the Tailcat coordinator FIRST and print the address immediately.
+      - name: Start Tailcat coordinator
+        env:
+          LOCAL_NODEKEY: ${{ inputs.local_nodekey }}
+        run: |
+          export TAILCAT_ADDR_FILE=/tmp/tailcat-coord.addr
+          nohup tailcat serve --key=new --allow="$LOCAL_NODEKEY" 3128 \
+            > /tmp/tailcat-coord.log 2>&1 &
+          for _ in $(seq 1 30); do
+            [ -s "$TAILCAT_ADDR_FILE" ] && break
+            sleep 0.5
+          done
+          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat-coord.log; exit 1; }
+
+          ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")
+          echo "TAILCAT_ADDR=$ADDR" >> "$GITHUB_ENV"
+          echo "TAILCAT_ADDR='$ADDR'"
+
+      # Address is already printed. Now wait for the 10 backends to publish.
       - name: Wait for 10 backend addresses
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for attempt in $(seq 1 60); do
+          for attempt in $(seq 1 120); do
             COUNT=$(gh api \
               "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
               --jq '[.artifacts[] | select(.name | startswith("backend-addr-"))] | length')
@@ -281,24 +296,6 @@ jobs:
           sleep 2
           curl -sS -x http://127.0.0.1:3128 -o /dev/null --max-time 20 https://opencode.ai/ \
             || { cat /tmp/haproxy.log; exit 1; }
-
-      - name: Start Tailcat coordinator
-        env:
-          LOCAL_NODEKEY: ${{ inputs.local_nodekey }}
-        run: |
-          export TAILCAT_ADDR_FILE=/tmp/tailcat-coord.addr
-          nohup tailcat serve --key=new --allow="$LOCAL_NODEKEY" 3128 \
-            > /tmp/tailcat-coord.log 2>&1 &
-          for _ in $(seq 1 30); do
-            [ -s "$TAILCAT_ADDR_FILE" ] && break
-            sleep 0.5
-          done
-          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat-coord.log; exit 1; }
-
-          ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")
-          echo "TAILCAT_ADDR=$ADDR" >> "$GITHUB_ENV"
-
-          echo "TAILCAT_ADDR='$ADDR'"
 
       - name: Publish connection instructions
         run: |
