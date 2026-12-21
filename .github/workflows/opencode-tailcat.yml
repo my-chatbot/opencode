@@ -6,134 +6,40 @@ name: OpenCode + Tailcat v2
 #
 # Traffic path:
 #   local opencode --standalone (tools/files stay local)
-#     -> 127.0.0.1:3128 (tailcat forward on your machine)
+#     -> 127.0.0.1:<random free local port> (tailcat forward on your machine)
 #     -> Tailcat tunnel
 #     -> this runner: Tailcat server -> loopback CONNECT proxy
 #     -> public model API over TLS (end-to-end encrypted)
 #
-# The Tailcat client public key below is an allowlist key, not a secret.
-# It is safe to keep in the workflow file. Never put a private key here.
+# Single-runner workflow. The local launcher dispatches this workflow with
+# inputs duration and local_nodekey, downloads the gateway address artifact,
+# picks a random free local port, starts tailcat forward, and runs
+# `opencode --standalone`:
+#   ./run.sh /path/to/your/project
 #
-# Default is a single runner: `gateways=1`, `active=1`. Use the local script to
-# dispatch and connect in one command:
-#   ./run-local-opencode.sh /path/to/project
-# It cancels this workflow run when you exit, so the runner stops; rerun the
-# script to get a fresh runner.
-#
-# Set `gateways` to 1-10 total gateway jobs and `active` (default 1) to how
-# many run at once. Setting `gateways` > `active` (e.g. 10 and 2) turns this
-# into a rolling pool: extra jobs wait in the workflow matrix and start
-# automatically when a running gateway job exits. The "all gateway addresses"
-# job waits for the initial active gateway addresses and prints a combined
-# summary/log block, then exits while the gateway jobs keep running.
-#
-# Rolling pool usage (optional, 2 active with queued replacements):
-#   GATEWAY_TOTAL=10 GATEWAY_POOL=2 ./run-local-opencode.sh /path/to/your/project
-#
-# Attach to an existing run without dispatching:
-#   GATEWAY_REPO=owner/repo GATEWAY_RUN_ID=12345 \
-#     ./run-local-opencode.sh /path/to/your/project
-#
-# Local machine usage (single address):
-#   TAILCAT_ADDR='tc...' ./run-local-opencode.sh /path/to/your/project
-#
-# Local machine usage (fixed list of addresses):
-#   TAILCAT_ADDRS='tc...,tc...' ./run-local-opencode.sh /path/to/your/project
-#
-# Multiple gateways only add free quota when they egress from different public
-# IPs. The local script prints each egress IP and warns on duplicates.
+# It cancels this workflow run when you exit or press Ctrl+C, so the runner
+# stops. Never put a private key or GitHub token in this workflow file.
 
 on:
   workflow_dispatch:
     inputs:
       duration:
-        description: Keep alive (minutes, max 350)
+        description: Keep alive (minutes, 1-350)
+        required: true
         default: "350"
         type: string
-      gateways:
-        description: Total gateway jobs in this run (1-10; extras wait for a pool slot)
-        default: "1"
-        type: choice
-        options:
-          - "1"
-          - "2"
-          - "3"
-          - "4"
-          - "5"
-          - "6"
-          - "7"
-          - "8"
-          - "9"
-          - "10"
-      active:
-        description: Gateway runners running at once (1-5; set both to 2+ for rolling pool)
-        default: "1"
-        type: choice
-        options:
-          - "1"
-          - "2"
-          - "3"
-          - "4"
-          - "5"
       local_nodekey:
-        description: Local Tailcat client public key (nodekey:...)
-        default: "nodekey:5b018c8239d1c964ad6cb79de1b71f8ce2898e17941d820d400f6317ab525512"
+        description: Local Tailcat client public key (nodekey:..., from `tailcat printpub`)
+        required: true
         type: string
 
 permissions: {}
 
 jobs:
-  prepare:
-    name: prepare gateway matrix
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.matrix.outputs.matrix }}
-      max_parallel: ${{ steps.matrix.outputs.max_parallel }}
-    steps:
-      - name: Build gateway matrix
-        id: matrix
-        env:
-          GATEWAYS: ${{ inputs.gateways }}
-          ACTIVE: ${{ inputs.active }}
-        run: |
-          set -euo pipefail
-          case "$GATEWAYS" in
-            1|2|3|4|5|6|7|8|9|10) ;;
-            *)
-              echo "gateways input must be 1-10, got: $GATEWAYS" >&2
-              exit 1
-              ;;
-          esac
-          case "$ACTIVE" in
-            1|2|3|4|5) ;;
-            *)
-              echo "active input must be 1-5, got: $ACTIVE" >&2
-              exit 1
-              ;;
-          esac
-          if [ "$ACTIVE" -gt "$GATEWAYS" ]; then
-            ACTIVE="$GATEWAYS"
-          fi
-          list=""
-          i=1
-          while [ "$i" -le "$GATEWAYS" ]; do
-            [ -z "$list" ] || list="$list,"
-            list="$list$i"
-            i=$((i + 1))
-          done
-          printf 'matrix={"gateway":[%s]}\n' "$list" >> "$GITHUB_OUTPUT"
-          printf 'max_parallel=%s\n' "$ACTIVE" >> "$GITHUB_OUTPUT"
-
   gateway:
-    name: gateway ${{ matrix.gateway }}
-    needs: prepare
+    name: gateway runner
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      max-parallel: ${{ fromJSON(needs.prepare.outputs.max_parallel) }}
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Install Tailcat
@@ -467,10 +373,43 @@ jobs:
       - name: Upload gateway address
         uses: actions/upload-artifact@v4
         with:
-          name: gateway-addr-${{ github.run_attempt }}-${{ matrix.gateway }}
+          name: gateway-addr-${{ github.run_attempt }}-1
           path: /tmp/gateway-addr.txt
           retention-days: 1
           if-no-files-found: error
+
+      - name: Publish connection instructions
+        env:
+          DURATION: ${{ inputs.duration }}
+        run: |
+          set -euo pipefail
+          TAILCAT_ADDR="$(tr -d '\r\n' < /tmp/gateway-addr.txt)"
+          {
+            echo "## OpenCode + Tailcat gateway"
+            echo ""
+            echo "**Tailcat address:**"
+            echo ""
+            echo '```text'
+            echo "$TAILCAT_ADDR"
+            echo '```'
+            echo ""
+            echo "The local launcher fetches this address automatically:"
+            echo ""
+            echo '```bash'
+            echo "./run.sh /path/to/your/project"
+            echo '```'
+            echo ""
+            echo "Or attach manually on your local machine (choose any free local port):"
+            echo ""
+            echo '```bash'
+            echo "tailcat forward --bind=127.0.0.1 '$TAILCAT_ADDR' 3128:3128"
+            echo "export HTTPS_PROXY=http://127.0.0.1:3128 HTTP_PROXY=http://127.0.0.1:3128"
+            echo "export NO_PROXY=localhost,127.0.0.1,::1"
+            echo "opencode --standalone /path/to/your/project"
+            echo '```'
+            echo ""
+            echo "Gateway stays alive up to ${DURATION} minutes; cancel the workflow run to stop it."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep alive
         env:
@@ -483,6 +422,10 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "$DURATION" -lt 1 ] || [ "$DURATION" -gt 350 ]; then
+            echo "duration must be 1-350 minutes" >&2
+            exit 1
+          fi
           deadline=$(( $(date +%s) + DURATION * 60 ))
           while :; do
             if [ -f /tmp/gateway.stop ]; then
@@ -513,140 +456,3 @@ jobs:
           done
           pkill -f '/tmp/egress-proxy.py' || true
           pkill -f 'tailcat serve' || true
-
-  collect:
-    name: all gateway addresses
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      actions: read
-    steps:
-      - name: Wait for initial gateways and print combined addresses
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          COUNT: ${{ inputs.gateways }}
-          ACTIVE: ${{ needs.prepare.outputs.max_parallel }}
-          DURATION: ${{ inputs.duration }}
-        run: |
-          set -euo pipefail
-          ACTIVE="${ACTIVE:-$COUNT}"
-          if [ "$ACTIVE" -gt "$COUNT" ]; then ACTIVE="$COUNT"; fi
-          TARGET="$ACTIVE"
-          ROLLING=0
-          if [ "$COUNT" -gt "$ACTIVE" ]; then ROLLING=1; fi
-          deadline=$((SECONDS + 600))
-          listing=""
-          eligible=""
-          while :; do
-            listing="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
-              --paginate --jq '.artifacts[] | "\(.name) \(.id)"' 2>/dev/null || true)"
-            eligible=""
-            for i in $(seq 1 "$COUNT"); do
-              if printf '%s\n' "$listing" | awk -v n="gateway-addr-$RUN_ATTEMPT-$i" '$1 == n {found=1} END {exit !found}'; then
-                eligible="$eligible $i"
-              fi
-            done
-            available_count="$(printf '%s\n' $eligible | wc -w)"
-            if [ "$available_count" -ge "$TARGET" ]; then
-              break
-            fi
-            jobs_tsv="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-              --paginate --jq '.jobs[] | "\(.name)\t\(.status)\t\(.conclusion)"' 2>/dev/null || true)"
-            if [ "$ROLLING" = 0 ]; then
-              for i in $(seq 1 "$COUNT"); do
-                case " $eligible " in *" $i "*) continue ;; esac
-                if printf '%s\n' "$jobs_tsv" | awk -F'\t' -v n="gateway $i" '$1 == n && $2 == "completed" && $3 != "success" {found=1} END {exit !found}'; then
-                  echo "Gateway $i failed before uploading its address. Check the 'gateway $i' job log." >&2
-                  exit 1
-                fi
-              done
-            else
-              counts="$(printf '%s\n' "$jobs_tsv" | awk -F'\t' '$1 ~ /^gateway [0-9]+$/ {total++; if ($2 == "completed") done++} END {print total+0, done+0}')"
-              read -r total_jobs done_jobs <<<"$counts"
-              if [ "$total_jobs" -gt 0 ] && [ "$done_jobs" -ge "$total_jobs" ]; then
-                echo "All gateway jobs completed but only $available_count of $TARGET initial address artifact(s) exist. Check the gateway job logs." >&2
-                exit 1
-              fi
-            fi
-            if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "Timed out waiting for at least $TARGET gateway address artifact(s); have:$eligible" >&2
-              echo "Check the gateway job logs; any other gateways keep running." >&2
-              exit 1
-            fi
-            sleep 10
-          done
-
-          selected="$(printf '%s\n' $eligible | sort -n | head -n "$TARGET")"
-          mkdir -p /tmp/addrs
-          indices=()
-          addrs=()
-          for i in $selected; do
-            id="$(printf '%s\n' "$listing" | awk -v n="gateway-addr-$RUN_ATTEMPT-$i" '$1 == n {print $2; exit}')"
-            gh api "repos/$REPO/actions/artifacts/$id/zip" > "/tmp/addrs/$i.zip"
-            addr="$(python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("gateway-addr.txt").decode().strip())' "/tmp/addrs/$i.zip")"
-            if [ -z "$addr" ]; then
-              echo "Empty address artifact for gateway $i" >&2
-              exit 1
-            fi
-            indices+=("$i")
-            addrs+=("$addr")
-          done
-          LIST="$(IFS=,; printf '%s' "${addrs[*]}")"
-          {
-            if [ "$ROLLING" = 1 ]; then
-              echo "## OpenCode + Tailcat rolling gateway pool ($ACTIVE active, $COUNT total)"
-              echo ""
-              echo "**Repository:** \`$REPO\`  **Workflow run:** \`$RUN_ID\`"
-              echo ""
-              echo "Start locally in rolling mode — queued runners replace runners that hit the daily limit:"
-              echo ""
-              echo '```bash'
-              echo "GATEWAY_REPO='$REPO' GATEWAY_RUN_ID='$RUN_ID' ./run-local-opencode.sh /path/to/your/project"
-              echo '```'
-              echo ""
-              echo "**Initial gateway addresses ($ACTIVE active):**"
-            else
-              echo "## OpenCode + Tailcat gateway addresses ($COUNT)"
-              echo ""
-              echo "**Repository:** \`$REPO\`  **Workflow run:** \`$RUN_ID\`"
-              echo ""
-              echo "Attach locally (cancels this workflow run when you exit or press Ctrl+C):"
-              echo ""
-              echo '```bash'
-              if [ "$ACTIVE" = 1 ]; then
-                echo "GATEWAY_REPO='$REPO' GATEWAY_RUN_ID='$RUN_ID' ./run-local-opencode.sh /path/to/your/project"
-              else
-                echo "GATEWAY_REPO='$REPO' GATEWAY_RUN_ID='$RUN_ID' GATEWAY_POOL='$ACTIVE' ./run-local-opencode.sh /path/to/your/project"
-              fi
-              echo '```'
-              echo ""
-              echo "**TAILCAT_ADDRS:**"
-            fi
-            echo '```text'
-            echo "$LIST"
-            echo '```'
-            echo ""
-            for j in "${!addrs[@]}"; do
-              echo "- gateway ${indices[$j]}: \`${addrs[$j]}\`"
-            done
-            echo ""
-            echo "Fixed-address fallback (does not replenish runners):"
-            echo ""
-            echo '```bash'
-            if [ "$TARGET" = "1" ]; then
-              echo "TAILCAT_ADDR='${addrs[0]}' ./run-local-opencode.sh /path/to/your/project"
-            else
-              echo "TAILCAT_ADDRS='$LIST' ./run-local-opencode.sh /path/to/your/project"
-            fi
-            echo '```'
-            echo ""
-            if [ "$ROLLING" = 1 ]; then
-              echo "Rolling mode keeps $ACTIVE runner(s) active from a queue of $COUNT; when a gateway IP hits the daily limit the script stops that runner, switches to the standby, and lets GitHub start the next queued job automatically. Multiple gateways only add quota when their egress IPs differ. Gateway jobs end after at most $DURATION minutes."
-            else
-              echo "Each address is an active gateway runner IP until the workflow jobs end (up to $DURATION minutes). The launcher prints each egress IP, warns on duplicate IPs, and with multiple fixed addresses auto-switches when a gateway hits the daily free limit. Multiple gateways only add quota when their egress IPs differ. Attach mode cancels this workflow run on exit by default; set GATEWAY_CANCEL_ON_EXIT=0 to keep it running."
-            fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
