@@ -1,298 +1,196 @@
-name: OpenCode + Tailcat (Single Backend + Auto Replace)
+name: OpenCode + Tailcat v4
 
 on:
   workflow_dispatch:
     inputs:
-      local_nodekey:
-        description: "Your local Tailcat client public key (nodekey:...)"
-        required: true
-        type: string
       duration:
-        description: "Keep alive (minutes, max 350)"
+        description: Keep alive (minutes)
         default: "350"
+        type: string
+      local_nodekey:
+        description: Local Tailcat client public key
+        required: true
         type: string
 
 permissions:
-  actions: read
+  actions: write
   contents: read
 
 jobs:
   gateway:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-
     steps:
-      - name: Install Tailcat, HAProxy, socat, jq, unzip
+      - name: Install
         run: |
-          curl -fLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
+          curl -fsLO https://github.com/tailscale/tailcat/releases/download/v0.8.0/tailcat_0.8.0_linux_amd64.deb
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb haproxy socat jq unzip
+          sudo apt-get install -y -qq ./tailcat_0.8.0_linux_amd64.deb haproxy socat unzip
 
-      # The gateway's own client key: used to authenticate tailcat forward
-      # connections to replacement backends. Its public half is sent to the
-      # replacement workflow via client_payload so the replacement's
-      # tailcat serve --allow includes it.
       - name: Generate replacement-client key
         id: keygen
         run: |
-          set -euo pipefail
-          tailcat genkey --client --key=replace-key > /tmp/genkey.out 2>&1
-          PUB=$(grep -o 'nodekey:[a-f0-9]*' /tmp/genkey.out | head -1)
-          [ -n "$PUB" ] || { cat /tmp/genkey.out >&2; exit 1; }
-          echo "replace_nodekey=$PUB" >> "$GITHUB_OUTPUT"
-          echo "Generated replacement-client key: $PUB"
+          tailcat genkey --client --key=replace-key >/dev/null
+          PUB=$(tailcat --key=replace-key printpub)
+          echo "pub=$PUB" >> "$GITHUB_OUTPUT"
 
-      # ---- Initial backend shard1: Python CONNECT proxy on THIS runner ----
-      - name: Start loopback CONNECT proxy (shard1)
+      - name: Start shard1 CONNECT proxy
         run: |
-          cat > /tmp/egress-proxy.py <<'PY'
+          cat > /tmp/proxy.py <<'PY'
           import ipaddress, socket, threading
 
-          def is_public(ip):
-              try:
-                  a = ipaddress.ip_address(ip.split("%", 1)[0])
-              except ValueError:
-                  return False
-              return a.is_global and not (
-                  a.is_private or a.is_loopback
-                  or a.is_link_local or a.is_multicast
-                  or a.is_reserved or a.is_unspecified
-              )
+          def pub(ip):
+              try: a = ipaddress.ip_address(ip.split("%",1)[0])
+              except ValueError: return False
+              return a.is_global and not (a.is_private or a.is_loopback or a.is_link_local or a.is_multicast or a.is_reserved or a.is_unspecified)
 
-          def pump(src, dst):
+          def pump(s, d):
               try:
-                  while True:
-                      d = src.recv(65536)
-                      if not d: break
-                      dst.sendall(d)
-              except OSError:
-                  pass
+                  while (b := s.recv(65536)): d.sendall(b)
+              except OSError: pass
               finally:
-                  try: dst.shutdown(socket.SHUT_WR)
+                  try: d.shutdown(socket.SHUT_WR)
                   except OSError: pass
 
           def handle(c):
               try:
                   c.settimeout(15)
-                  head = b""
-                  while b"\r\n\r\n" not in head:
-                      ch = c.recv(4096)
-                      if not ch: return
-                      head += ch
-                  line = head.split(b"\r\n", 1)[0].decode("latin-1")
-                  method, target, _ = line.split(" ", 2)
-                  if method.upper() != "CONNECT":
-                      c.sendall(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n"); return
-                  host, port_s = target.rsplit(":", 1)
-                  host = host.strip("[]")
-                  port = int(port_s)
-                  if port != 443:
-                      c.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n"); return
-                  infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-                  pub = [i for i in infos if is_public(i[4][0])]
-                  if not pub:
-                      c.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n"); return
-                  fam, typ, proto, _, addr = pub[0]
-                  up = socket.socket(fam, typ, proto)
-                  up.settimeout(15)
-                  up.connect(addr)
-                  up.settimeout(None)
-                  c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                  t = threading.Thread(target=pump, args=(c, up), daemon=True)
-                  t.start()
-                  pump(up, c)
-                  t.join(timeout=5)
+                  h = b""
+                  while b"\r\n\r\n" not in h:
+                      x = c.recv(4096)
+                      if not x: return
+                      h += x
+                  m, t, _ = h.split(b"\r\n",1)[0].decode().split(" ",2)
+                  if m.upper() != "CONNECT": c.sendall(b"HTTP/1.1 405\r\n\r\n"); return
+                  host, ps = t.rsplit(":",1); host = host.strip("[]"); port = int(ps)
+                  if port != 443: c.sendall(b"HTTP/1.1 403\r\n\r\n"); return
+                  addrs = [i for i in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM) if pub(i[4][0])]
+                  if not addrs: c.sendall(b"HTTP/1.1 403\r\n\r\n"); return
+                  f, ty, pr, _, ad = addrs[0]
+                  u = socket.socket(f, ty, pr); u.settimeout(15); u.connect(ad); u.settimeout(None)
+                  c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                  th = threading.Thread(target=pump, args=(c,u), daemon=True); th.start()
+                  pump(u, c); th.join(5)
               except Exception:
-                  try: c.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                  try: c.sendall(b"HTTP/1.1 502\r\n\r\n")
                   except Exception: pass
               finally:
                   try: c.close()
                   except OSError: pass
 
-          srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-          srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-          srv.bind(("127.0.0.1", 3128))
-          srv.listen(128)
+          srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          srv.bind(("127.0.0.1", 3128)); srv.listen(128)
           while True:
-              conn, _ = srv.accept()
-              threading.Thread(target=handle, args=(conn,), daemon=True).start()
+              c, _ = srv.accept()
+              threading.Thread(target=handle, args=(c,), daemon=True).start()
           PY
+          nohup python3 /tmp/proxy.py >/tmp/proxy.log 2>&1 &
+          for _ in $(seq 30); do
+            python3 -c 'import socket; socket.create_connection(("127.0.0.1", 3128), 1).close()' 2>/dev/null && break
+            sleep 0.2
+          done
+          python3 -c 'import socket; socket.create_connection(("127.0.0.1", 3128), 1).close()' 2>/dev/null || { cat /tmp/proxy.log; exit 1; }
 
-          nohup python3 /tmp/egress-proxy.py > /tmp/proxy.log 2>&1 &
-          sleep 1
-          curl -sS -x http://127.0.0.1:3128 -o /dev/null --max-time 15 https://opencode.ai/ \
-            || { cat /tmp/proxy.log; exit 1; }
-
-      # ---- HAProxy: frontend 3129, backend shard1 → 127.0.0.1:3128 ----
-      - name: Start HAProxy with Runtime API
+      - name: Start HAProxy
         run: |
           rm -f /tmp/haproxy.sock
-          {
-            echo "global"
-            echo "  log stdout format raw local0"
-            echo "  maxconn 4096"
-            echo "  stats socket /tmp/haproxy.sock mode 666 level admin"
-            echo ""
-            echo "defaults"
-            echo "  log global"
-            echo "  mode tcp"
-            echo "  option tcplog"
-            echo "  option tcpka"
-            echo "  timeout connect 10s"
-            echo "  timeout client 300s"
-            echo "  timeout server 300s"
-            echo ""
-            echo "frontend gateway"
-            echo "  bind 127.0.0.1:3129"
-            echo "  default_backend egress"
-            echo ""
-            echo "backend egress"
-            echo "  balance roundrobin"
-            echo "  server shard1 127.0.0.1:3128 check inter 10s fall 3 rise 2"
-          } > /tmp/haproxy.cfg
-
-          nohup haproxy -f /tmp/haproxy.cfg > /tmp/haproxy.log 2>&1 &
+          cat > /tmp/haproxy.cfg <<'EOF'
+          global
+            stats socket /tmp/haproxy.sock mode 666 level admin
+          defaults
+            mode tcp
+            option tcpka
+            timeout connect 10s
+            timeout client 300s
+            timeout server 300s
+          frontend gateway
+            bind 127.0.0.1:3129
+            default_backend egress
+          backend egress
+            balance roundrobin
+            server shard1 127.0.0.1:3128 check inter 10s fall 3 rise 2
+          EOF
+          nohup haproxy -f /tmp/haproxy.cfg >/tmp/haproxy.log 2>&1 &
           sleep 2
-          curl -sS -x http://127.0.0.1:3129 -o /dev/null --max-time 20 https://opencode.ai/ \
-            || { cat /tmp/haproxy.log; exit 1; }
+          curl -sS -x http://127.0.0.1:3129 -o /dev/null --max-time 20 https://opencode.ai/ || { cat /tmp/haproxy.log; exit 1; }
 
-      # ---- Tailcat serve: expose HAProxy (3129) to local client ----
       - name: Start Tailcat gateway
         env:
           LOCAL_NODEKEY: ${{ inputs.local_nodekey }}
         run: |
-          export TAILCAT_ADDR_FILE=/tmp/tailcat-coord.addr
-          nohup tailcat serve --key=new --allow="$LOCAL_NODEKEY" 3129 \
-            > /tmp/tailcat-coord.log 2>&1 &
-          for _ in $(seq 1 30); do
+          export TAILCAT_ADDR_FILE=/tmp/tailcat.addr
+          nohup tailcat serve --key=new --allow="$LOCAL_NODEKEY" 3129 >/tmp/tailcat.log 2>&1 &
+          for _ in $(seq 30); do
             [ -s "$TAILCAT_ADDR_FILE" ] && break
             sleep 0.5
           done
-          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat-coord.log; exit 1; }
-
+          [ -s "$TAILCAT_ADDR_FILE" ] || { cat /tmp/tailcat.log; exit 1; }
           ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")
           echo "TAILCAT_ADDR=$ADDR" >> "$GITHUB_ENV"
-          echo "TAILCAT_ADDR='$ADDR'"
-
-      - name: Publish connection instructions
-        run: |
           {
-            echo "## OpenCode + Tailcat — single backend with auto-replace"
-            echo ""
-            echo "**TAILCAT_ADDR:**"
-            echo '```text'
-            echo "$TAILCAT_ADDR"
+            echo "## OpenCode + Tailcat"
+            echo
             echo '```'
-            echo ""
-            echo '```bash'
-            echo "TAILCAT_ADDR='$TAILCAT_ADDR' ./run-local-opencode.sh /path/to/project"
+            echo "TAILCAT_ADDR='$ADDR' ./run-local-opencode.sh /path/to/project"
             echo '```'
+            echo
+            echo "**Auto-replace:** monitors through HAProxy; on HTTP 429 dispatches a fresh backend runner."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # ---- Monitor: probe through HAProxy; on 429, dispatch replacement ----
-      - name: Start 429 monitor and replacement agent
+      - name: Start 429 monitor
         env:
           GH_TOKEN: ${{ secrets.REPLACEMENT_PAT }}
-          REPLACE_NODEKEY: ${{ steps.keygen.outputs.replace_nodekey }}
+          NODEKEY: ${{ steps.keygen.outputs.pub }}
         run: |
-          cat > /tmp/monitor.sh <<'SH'
+          cat > /tmp/mon.sh <<SH
           #!/bin/bash
-          set -u
-
           SOCK=/tmp/haproxy.sock
-          SHARDS="1"
-          NEXT_SHARD=2
           REPO="${{ github.repository }}"
-          REPLACE_KEY="$HOME/.config/tailcat/keys/replace-key.private.json"
-
+          KEY="\$HOME/.config/tailcat/keys/replace-key.private.json"
+          CUR=1; NEXT=2
           probe() {
-            local port=$1
-            local code
-            code=$(curl -sS -x "http://127.0.0.1:${port}" -o /dev/null -w "%{http_code}" \
-              --max-time 20 \
-              -X POST "https://opencode.ai/v1/chat/completions" \
-              -H "Content-Type: application/json" \
-              -H "Authorization: Bearer public" \
-              -d '{"model":"big-pickle","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":false}' \
-              2>/dev/null || echo "000")
-            echo "$code"
+            curl -s -x http://127.0.0.1:3129 -o /dev/null -w "%{http_code}" --max-time 20 \\
+              -X POST https://opencode.ai/v1/chat/completions \\
+              -H "Content-Type: application/json" -H "Authorization: Bearer public" \\
+              -d '{"model":"big-pickle","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"stream":false}' \\
+              2>/dev/null || echo 000
           }
-
-          haproxy_disable() {
-            echo "set server egress/shard$1 state maint" | socat stdio "$SOCK" >/dev/null 2>&1 || true
-          }
-
-          haproxy_add() {
-            local shard=$1 port=$2
-            echo "add server egress/shard${shard} 127.0.0.1:${port} check inter 10s fall 3 rise 2" \
-              | socat stdio "$SOCK" >/dev/null 2>&1 || true
-            echo "enable server egress/shard${shard}" | socat stdio "$SOCK" >/dev/null 2>&1 || true
-          }
-
+          hp() { echo "\$1" | socat stdio "\$SOCK" >/dev/null 2>&1; }
           while true; do
-            for shard in $SHARDS; do
-              port=$((3000 + 100 + shard))   # shard1->3128, shard2->3129... not used; probe through 3129
-              # Probe through HAProxy frontend (3129), not directly to shard ports.
-              # This exercises the same path local traffic uses and sees 429 when
-              # the active backend(s) are all exhausted.
-              code=$(probe 3129)
-              if [ "$code" = "429" ]; then
-                echo "$(date -u) active shard(s) hit 429 — replacing shard ${shard}"
-                haproxy_disable "$shard"
-
-                REPL_ID="$(date +%s)-${shard}"
-                gh api "repos/${REPO}/dispatches" \
-                  -f event_type=replace-backend \
-                  -f "client_payload[replace_nodekey]=${REPLACE_NODEKEY}" \
-                  -f "client_payload[replacement_id]=${REPL_ID}" \
-                  -f "client_payload[old_shard]=${shard}" || true
-
-                NAME="replacement-addr-${REPL_ID}"
-                for _ in $(seq 1 120); do
-                  AID=$(gh api "repos/${REPO}/actions/artifacts?per_page=100" \
-                    --jq "[.artifacts[] | select(.name == \"${NAME}\")][0].id // empty" 2>/dev/null)
-                  [ -n "$AID" ] && break
-                  sleep 10
-                done
-
-                if [ -n "${AID:-}" ]; then
-                  mkdir -p /tmp/repl
-                  gh api "repos/${REPO}/actions/artifacts/${AID}/zip" > /tmp/repl.zip
-                  unzip -o /tmp/repl.zip -d /tmp/repl >/dev/null
-                  REPL_ADDR=$(tr -d '\r\n' < /tmp/repl/*.addr)
-
-                  NEW_PORT=$((4000 + NEXT_SHARD))
-                  nohup tailcat forward \
-                    --key="$REPLACE_KEY" \
-                    --bind=127.0.0.1 "$REPL_ADDR" "${NEW_PORT}:3128" \
-                    > "/tmp/fwd-${NEXT_SHARD}.log" 2>&1 &
-
-                  haproxy_add "$NEXT_SHARD" "$NEW_PORT"
-                  echo "$(date -u) added shard ${NEXT_SHARD} (port ${NEW_PORT}) to HAProxy"
-
-                  SHARDS=$(echo "$SHARDS" | tr ' ' '\n' | grep -vx "$shard" | tr '\n' ' ')
-                  SHARDS="${SHARDS}${NEXT_SHARD} "
-                  SHARDS=$(echo "$SHARDS" | xargs)
-                  NEXT_SHARD=$((NEXT_SHARD + 1))
-                else
-                  echo "$(date -u) timed out waiting for replacement of shard ${shard}"
-                fi
-              fi
+            [ "\$(probe)" = "429" ] || { sleep 30; continue; }
+            echo "\$(date -u) 429 on shard \$CUR, dispatching"
+            ID="\$(date +%s)"
+            gh api "repos/\$REPO/dispatches" -f event_type=replace-backend \\
+              -f "client_payload[nodekey]=\$NODEKEY" -f "client_payload[id]=\$ID" || true
+            AID=""
+            for _ in \$(seq 60); do
+              AID=\$(gh api "repos/\$REPO/actions/artifacts?per_page=100" \\
+                --jq "[.artifacts[] | select(.name == \"repl-\$ID\")][0].id // empty")
+              [ -n "\$AID" ] && break
+              sleep 10
             done
+            [ -n "\$AID" ] || { echo timeout; sleep 30; continue; }
+            mkdir -p /tmp/repl
+            gh api "repos/\$REPO/actions/artifacts/\$AID/zip" >/tmp/repl.zip
+            unzip -oq /tmp/repl.zip -d /tmp/repl
+            ADDR=\$(tr -d '\\r\\n' < /tmp/repl/*.addr)
+            PORT=\$((4000 + NEXT))
+            nohup tailcat forward --key="\$KEY" --bind=127.0.0.1 "\$ADDR" "\$PORT:3128" >/tmp/fwd-\$NEXT.log 2>&1 &
+            sleep 2
+            hp "add server egress/shard\$NEXT 127.0.0.1:\$PORT check inter 10s fall 3 rise 2"
+            hp "enable server egress/shard\$NEXT"
+            sleep 1
+            hp "set server egress/shard\$CUR state maint"
+            echo "\$(date -u) switched \$CUR -> \$NEXT"
+            CUR=\$NEXT; NEXT=\$((NEXT + 1))
             sleep 30
           done
           SH
-          chmod +x /tmp/monitor.sh
-          nohup /tmp/monitor.sh > /tmp/monitor.log 2>&1 &
+          nohup bash /tmp/mon.sh >/tmp/mon.log 2>&1 &
 
       - name: Keep alive
         run: sleep "${{ inputs.duration }}m"
 
       - name: Cleanup
         if: always()
-        run: |
-          pkill -f 'tailcat serve' || true
-          pkill -f 'tailcat forward' || true
-          pkill -f 'haproxy' || true
-          pkill -f 'egress-proxy.py' || true
-          pkill -f 'monitor.sh' || true
+        run: pkill -f 'tailcat|haproxy|proxy.py|mon.sh' || true
