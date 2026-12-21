@@ -23,7 +23,7 @@ jobs:
       - name: Start loopback CONNECT proxy
         run: |
           cat > /tmp/egress-proxy.py <<'PY'
-          import ipaddress, socket, threading, time
+          import ipaddress, socket, threading
 
           def is_public(ip):
               try:
