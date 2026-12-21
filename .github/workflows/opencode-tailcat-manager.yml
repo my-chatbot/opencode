@@ -233,11 +233,12 @@ jobs:
 
       - name: Start HAProxy with Runtime API
         run: |
+          rm -f /tmp/haproxy.sock
           {
             echo "global"
             echo "  log stdout format raw local0"
             echo "  maxconn 4096"
-            echo "  stats socket /var/run/haproxy.sock mode 666 level admin"
+            echo "  stats socket /tmp/haproxy.sock mode 666 level admin"
             echo ""
             echo "defaults"
             echo "  log global"
@@ -304,14 +305,12 @@ jobs:
           #!/bin/bash
           set -u
 
-          SOCK=/var/run/haproxy.sock
+          SOCK=/tmp/haproxy.sock
           SHARDS="1 2 3"
           NEXT_SHARD=4
           REPO="${{ github.repository }}"
           COORD_KEY="$HOME/.config/tailcat/keys/coord-key.private.json"
 
-          # Probe through the backend's forward port with a MINIMAL CHAT request.
-          # /v1/models is exempt from the free-tier gate and will NOT return 429.
           probe() {
             local port=$1
             local code
@@ -325,12 +324,10 @@ jobs:
             echo "$code"
           }
 
-          # Disable exhausted server in HAProxy (in-memory, no reload).
           haproxy_disable() {
             echo "set server egress/shard$1 state maint" | socat stdio "$SOCK" >/dev/null 2>&1 || true
           }
 
-          # Add + enable a new server in HAProxy.
           haproxy_add() {
             local shard=$1 port=$2
             echo "add server egress/shard${shard} 127.0.0.1:${port} check inter 10s fall 3 rise 2" \
@@ -353,7 +350,6 @@ jobs:
                   -f "client_payload[replacement_id]=${REPL_ID}" \
                   -f "client_payload[old_shard]=${shard}" || true
 
-                # Wait for the replacement artifact to appear.
                 NAME="replacement-addr-${REPL_ID}"
                 for _ in $(seq 1 120); do
                   AID=$(gh api \
