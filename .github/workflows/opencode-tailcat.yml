@@ -1,4 +1,4 @@
-name: OpenCode + Tailcat v2
+name: OpenCode + Tailcat
 
 # GATEWAY ONLY. No OpenCode, no agent, no checkout, and no project files run
 # on this runner. It only runs an HTTPS CONNECT proxy on 127.0.0.1:3128 and
@@ -15,8 +15,10 @@ name: OpenCode + Tailcat v2
 # It is safe to keep in the workflow file. Never put a private key here.
 #
 # Set the `gateways` input to 1-5 to start that many independent gateway jobs
-# in one dispatch (one runner, one Tailcat address each). Collect one
-# TAILCAT_ADDR per gateway from the run summary, then:
+# in one dispatch (one runner, one Tailcat address each). The "all gateway
+# addresses" job waits for every gateway's address artifact, prints one
+# combined TAILCAT_ADDRS command in its log and step summary, then exits while
+# the gateway jobs keep running.
 #
 # Local machine usage (single gateway):
 #   TAILCAT_ADDR='tc...' ./run-local-opencode.sh /path/to/your/project
@@ -367,47 +369,18 @@ jobs:
             echo "Tailcat gateway failed to start" >&2
             exit 1
           fi
-          echo "TAILCAT_ADDR=$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")" >> "$GITHUB_ENV"
+          TAILCAT_ADDR="$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")"
+          echo "TAILCAT_ADDR=$TAILCAT_ADDR" >> "$GITHUB_ENV"
+          echo "TAILCAT_ADDR=$TAILCAT_ADDR"
+          printf '%s' "$TAILCAT_ADDR" > /tmp/gateway-addr.txt
 
-      - name: Publish connection instructions
-        env:
-          GATEWAY_INDEX: ${{ matrix.gateway }}
-          GATEWAY_COUNT: ${{ inputs.gateways }}
-          GATEWAY_DURATION: ${{ inputs.duration }}
-        run: |
-          set -euo pipefail
-          {
-            echo "## OpenCode + Tailcat gateway $GATEWAY_INDEX of $GATEWAY_COUNT"
-            echo ""
-            echo "No OpenCode server, agent, or project files are running on this runner. This job only relays HTTPS CONNECT traffic to the public model API from the runner's IP. TLS stays end-to-end between your local OpenCode and the API."
-            echo ""
-            echo "**TAILCAT_ADDR (gateway $GATEWAY_INDEX):**"
-            echo '```text'
-            echo "$TAILCAT_ADDR"
-            echo '```'
-            echo ""
-            if [ "$GATEWAY_COUNT" = "1" ]; then
-              echo "On your local machine, in the repo containing \`run-local-opencode.sh\`:"
-              echo ""
-              echo '```bash'
-              echo "TAILCAT_ADDR='$TAILCAT_ADDR' ./run-local-opencode.sh /path/to/your/project"
-              echo '```'
-            else
-              echo "Collect one \`TAILCAT_ADDR\` from each gateway summary ($GATEWAY_COUNT total), then on your local machine, in the repo containing \`run-local-opencode.sh\`:"
-              echo ""
-              echo '```bash'
-              echo "TAILCAT_ADDRS='<gateway 1 addr>,<gateway 2 addr>,...' ./run-local-opencode.sh /path/to/your/project"
-              echo '```'
-              echo ""
-              echo "The local script starts one tunnel per address, prints each egress IP, warns if runners reused the same IP, and rotates away from an IP that hits the daily free limit (exit OpenCode to switch to the next gateway)."
-            fi
-            echo ""
-            echo "OpenCode and your files stay local. Model/API requests go through this gateway runner's egress IP until this job ends (max $GATEWAY_DURATION minutes). Stop the local script's \`tailcat forward\` by exiting OpenCode."
-            echo ""
-            echo "The local machine must hold the Tailcat client key whose public key equals the workflow input \`local_nodekey\`. If your key differs, run \`tailcat printpub\` locally and start this workflow with that \`nodekey:...\` value."
-            echo ""
-            echo "Blunt note: OpenCode's free daily quota is IP-based, and this only changes the egress IP to the runner's. It does not create unlimited quota, shared/datacenter runner IPs can also be rate-limited or flagged, and multiple gateways only add quota when their egress IPs differ. For reliable access, use a paid provider key/OpenCode Go or a local model."
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload gateway address
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-addr-${{ github.run_attempt }}-${{ matrix.gateway }}
+          path: /tmp/gateway-addr.txt
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Keep alive
         run: sleep "${{ inputs.duration }}m"
@@ -422,3 +395,89 @@ jobs:
           done
           pkill -f '/tmp/egress-proxy.py' || true
           pkill -f 'tailcat serve' || true
+
+  collect:
+    name: all gateway addresses
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for all gateways and print combined addresses
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          COUNT: ${{ inputs.gateways }}
+          DURATION: ${{ inputs.duration }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 600))
+          listing=""
+          while :; do
+            listing="$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?per_page=100" \
+              --paginate --jq '.artifacts[] | "\(.name) \(.id)"' 2>/dev/null || true)"
+            missing=""
+            for i in $(seq 1 "$COUNT"); do
+              if ! printf '%s\n' "$listing" | awk -v n="gateway-addr-$RUN_ATTEMPT-$i" '$1 == n {found=1} END {exit !found}'; then
+                missing="$missing $i"
+              fi
+            done
+            if [ -z "$missing" ]; then
+              break
+            fi
+            jobs_tsv="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+              --paginate --jq '.jobs[] | "\(.name)\t\(.status)\t\(.conclusion)"' 2>/dev/null || true)"
+            for i in $missing; do
+              if printf '%s\n' "$jobs_tsv" | awk -F'\t' -v n="gateway $i" '$1 == n && $2 == "completed" && $3 != "success" {found=1} END {exit !found}'; then
+                echo "Gateway $i failed before uploading its address. Check the 'gateway $i' job log." >&2
+                exit 1
+              fi
+            done
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "Timed out waiting for address artifact(s) from gateway(s):$missing" >&2
+              echo "Check those gateway job logs; any other gateways keep running." >&2
+              exit 1
+            fi
+            sleep 10
+          done
+
+          mkdir -p /tmp/addrs
+          addrs=()
+          for i in $(seq 1 "$COUNT"); do
+            id="$(printf '%s\n' "$listing" | awk -v n="gateway-addr-$RUN_ATTEMPT-$i" '$1 == n {print $2; exit}')"
+            gh api "repos/$REPO/actions/artifacts/$id/zip" > "/tmp/addrs/$i.zip"
+            addr="$(python3 -c 'import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read("gateway-addr.txt").decode().strip())' "/tmp/addrs/$i.zip")"
+            if [ -z "$addr" ]; then
+              echo "Empty address artifact for gateway $i" >&2
+              exit 1
+            fi
+            addrs+=("$addr")
+          done
+          LIST="$(IFS=,; printf '%s' "${addrs[*]}")"
+          {
+            echo "## OpenCode + Tailcat gateway addresses ($COUNT)"
+            echo ""
+            echo "**TAILCAT_ADDRS:**"
+            echo '```text'
+            echo "$LIST"
+            echo '```'
+            echo ""
+            for i in "${!addrs[@]}"; do
+              echo "- gateway $((i + 1)): \`${addrs[$i]}\`"
+            done
+            echo ""
+            echo "Copy and run on your local machine, in the repo containing \`run-local-opencode.sh\`:"
+            echo ""
+            echo '```bash'
+            if [ "$COUNT" = "1" ]; then
+              echo "TAILCAT_ADDR='${addrs[0]}' ./run-local-opencode.sh /path/to/your/project"
+            else
+              echo "TAILCAT_ADDRS='$LIST' ./run-local-opencode.sh /path/to/your/project"
+            fi
+            echo '```'
+            echo ""
+            echo "OpenCode and your files stay local. Model/API traffic exits through the gateway runners' IPs until the gateway jobs end (up to $DURATION minutes). The local script starts one tunnel per address, prints each egress IP, warns on duplicate IPs, and auto-switches when a gateway hits the daily free limit. Multiple gateways only add quota when their egress IPs differ."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
