@@ -1,24 +1,17 @@
 name: OpenCode + Tailcat v2
 
-# GATEWAY ONLY. No OpenCode, no agent, no checkout, and no project files run
-# on this runner. It only runs an HTTPS CONNECT proxy on 127.0.0.1:3128 and
-# exposes that proxy through Tailcat to the local_nodekey allowlist input.
+# GATEWAY ONLY. This runner exposes a loopback HTTPS CONNECT proxy through
+# Tailcat; OpenCode, tools, files, and auth stay on your machine.
 #
-# Traffic path:
-#   local opencode --standalone (tools/files stay local)
-#     -> 127.0.0.1:<random free local port> (tailcat forward on your machine)
-#     -> Tailcat tunnel
-#     -> this runner: Tailcat server -> loopback CONNECT proxy
-#     -> public model API over TLS (end-to-end encrypted)
+# Local opencode --standalone
+#   -> 127.0.0.1:<random free port> (tailcat forward)
+#   -> Tailcat tunnel -> runner loopback proxy -> public model API
 #
-# Single-runner workflow. The local launcher dispatches this workflow with
-# inputs duration and local_nodekey, downloads the gateway address artifact,
-# picks a random free local port, starts tailcat forward, and runs
-# `opencode --standalone`:
+# Dispatch and connect with:
 #   ./run.sh /path/to/your/project
 #
-# It cancels this workflow run when you exit or press Ctrl+C, so the runner
-# stops. Never put a private key or GitHub token in this workflow file.
+# run.sh downloads the address artifact, starts the tunnel, and cancels this
+# workflow run when OpenCode exits. Never put a private key or token here.
 
 on:
   workflow_dispatch:
@@ -42,6 +35,17 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Validate inputs
+        env:
+          DURATION: ${{ inputs.duration }}
+          LOCAL_NODEKEY: ${{ inputs.local_nodekey }}
+        run: |
+          set -euo pipefail
+          [[ "$DURATION" =~ ^[0-9]+$ ]] || { echo "duration must be whole minutes" >&2; exit 1; }
+          (( 10#$DURATION >= 1 && 10#$DURATION <= 350 )) || { echo "duration must be 1-350 minutes" >&2; exit 1; }
+          LOCAL_NODEKEY="$(printf '%s' "$LOCAL_NODEKEY" | tr -d '\r\n')"
+          [[ "$LOCAL_NODEKEY" =~ ^nodekey:[0-9a-fA-F]+$ ]] || { echo "local_nodekey must be nodekey:<hex>" >&2; exit 1; }
+
       - name: Install Tailcat
         run: |
           set -euo pipefail
@@ -340,15 +344,6 @@ jobs:
         run: |
           set -euo pipefail
           LOCAL_NODEKEY="$(printf '%s' "$LOCAL_NODEKEY" | tr -d '\r\n')"
-          case "$LOCAL_NODEKEY" in
-            nodekey:*) ;;
-            *)
-              echo "Workflow input local_nodekey is missing or not a nodekey:..." >&2
-              echo "On your local machine run: tailcat printpub" >&2
-              echo "Then set that public key as the local_nodekey input and rerun." >&2
-              exit 1
-              ;;
-          esac
 
           export TAILCAT_ADDR_FILE=/tmp/tailcat-gateway.addr
           rm -f "$TAILCAT_ADDR_FILE" /tmp/tailcat-gateway.log
@@ -366,7 +361,6 @@ jobs:
             exit 1
           fi
           TAILCAT_ADDR="$(tr -d '\r\n' < "$TAILCAT_ADDR_FILE")"
-          echo "TAILCAT_ADDR=$TAILCAT_ADDR" >> "$GITHUB_ENV"
           echo "TAILCAT_ADDR=$TAILCAT_ADDR"
           printf '%s' "$TAILCAT_ADDR" > /tmp/gateway-addr.txt
 
@@ -379,36 +373,22 @@ jobs:
           if-no-files-found: error
 
       - name: Publish connection instructions
-        env:
-          DURATION: ${{ inputs.duration }}
         run: |
           set -euo pipefail
           TAILCAT_ADDR="$(tr -d '\r\n' < /tmp/gateway-addr.txt)"
           {
             echo "## OpenCode + Tailcat gateway"
             echo ""
-            echo "**Tailcat address:**"
+            echo "**Tailcat address:** \`$TAILCAT_ADDR\`"
             echo ""
-            echo '```text'
-            echo "$TAILCAT_ADDR"
-            echo '```'
+            echo "Automatic: \`./run.sh /path/to/your/project\`"
             echo ""
-            echo "The local launcher fetches this address automatically:"
-            echo ""
-            echo '```bash'
-            echo "./run.sh /path/to/your/project"
-            echo '```'
-            echo ""
-            echo "Or attach manually on your local machine (choose any free local port):"
-            echo ""
+            echo "Manual (choose any free local port):"
             echo '```bash'
             echo "tailcat forward --bind=127.0.0.1 '$TAILCAT_ADDR' 3128:3128"
-            echo "export HTTPS_PROXY=http://127.0.0.1:3128 HTTP_PROXY=http://127.0.0.1:3128"
-            echo "export NO_PROXY=localhost,127.0.0.1,::1"
+            echo "export HTTPS_PROXY=http://127.0.0.1:3128 HTTP_PROXY=http://127.0.0.1:3128 NO_PROXY=localhost,127.0.0.1,::1"
             echo "opencode --standalone /path/to/your/project"
             echo '```'
-            echo ""
-            echo "Gateway stays alive up to ${DURATION} minutes; cancel the workflow run to stop it."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep alive
@@ -416,17 +396,8 @@ jobs:
           DURATION: ${{ inputs.duration }}
         run: |
           set -euo pipefail
-          case "$DURATION" in
-            ''|*[!0-9]*)
-              echo "duration must be whole minutes" >&2
-              exit 1
-              ;;
-          esac
-          if [ "$DURATION" -lt 1 ] || [ "$DURATION" -gt 350 ]; then
-            echo "duration must be 1-350 minutes" >&2
-            exit 1
-          fi
-          deadline=$(( $(date +%s) + DURATION * 60 ))
+          duration_min=$((10#$DURATION))
+          deadline=$(( $(date +%s) + duration_min * 60 ))
           while :; do
             if [ -f /tmp/gateway.stop ]; then
               echo "Stop requested by authorized local client; ending gateway job early."
