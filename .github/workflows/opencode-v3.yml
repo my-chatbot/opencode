@@ -187,7 +187,6 @@ jobs:
           pkill -f 'egress-proxy.py' || true
 
   coordinator:
-    # FIX: depend only on keygen, not backend
     needs: keygen
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -211,9 +210,10 @@ jobs:
           cp /tmp/coord-key/coord-key.private.json \
              "$HOME/.config/tailcat/keys/coord-key.private.json"
           chmod 600 "$HOME/.config/tailcat/keys/coord-key.private.json"
-          tailcat printpub --key=coord-key
 
-      # Start the Tailcat coordinator FIRST and print the address immediately.
+          # --key is a global flag and must come BEFORE printpub
+          tailcat --key=coord-key printpub
+
       - name: Start Tailcat coordinator
         env:
           LOCAL_NODEKEY: ${{ inputs.local_nodekey }}
@@ -231,7 +231,6 @@ jobs:
           echo "TAILCAT_ADDR=$ADDR" >> "$GITHUB_ENV"
           echo "TAILCAT_ADDR='$ADDR'"
 
-      # Address is already printed. Now wait for the 10 backends to publish.
       - name: Wait for 10 backend addresses
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
